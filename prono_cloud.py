@@ -30,7 +30,7 @@ TOPIC = os.environ.get("NTFY_TOPIC", "").strip()
 STAKE = 2.0                 # 2 EUR par cheval
 TAKE_PLACE = 0.18
 MIN_RAPPORT = 1.10
-HORSES_PER_RACE = 4         # 4 chevaux en simple place par course
+HORSES_PER_RACE = 3         # 3 chevaux en simple place par course
 MIN_P_TOP = 0.75            # course retenue si un cheval a 75 % ou plus d'etre place (pas de limite par jour)
 SCAN_AHEAD = 180            # on regarde les courses des 3 prochaines heures a chaque passage
 AFTERNOON = (11, 20)        # departs entre 11h et 20h (heure de Paris)
@@ -295,7 +295,7 @@ def score4(race):
 # ------------------------------------------------------------------ etapes
 PROMPT_BET = """L'utilisateur joue {n} chevaux en SIMPLE PLACÉ dans cette course, {stake:.0f} € chacun ({total:.0f} € au total).
 Il recevra ton conseil maintenant, environ 30 minutes avant le départ : c'est le pari final, il va le jouer.
-Objectif : le maximum de chevaux payés (3 places payées, donc au mieux 3 chevaux sur 4 gagnants).
+Objectif : le maximum de chevaux payés (3 places payées, donc au mieux tes {n} chevaux tous gagnants).
 
 Données PMU en direct ({heure}), les {top} favoris :
 - p_place : probabilité estimée d'être payé en placé (prudente),
@@ -408,9 +408,9 @@ def step_bet(d, bets, plan):
                 "cree_le": t.isoformat(timespec="minutes"), "cree_ts": int(t.timestamp() * 1000), "final": True,
             }
             title = (f"⏰ Départ dans {mins} min · {race['course']} {race['hippodrome']} {race['depart']} · "
-                     f"4 × SIMPLE PLACÉ {STAKE:.0f} € : " + ", ".join(str(hh["num"]) for hh, _ in picks))
+                     f"{len(picks)} × SIMPLE PLACÉ {STAKE:.0f} € : " + ", ".join(str(hh["num"]) for hh, _ in picks))
             publish("bet", title, {"bet": bet, **({"silent": True} if i else {})}, priority=5 if i == 0 else 1)
-        log.append(f"{race['course']} : 4 places publies ({nums})")
+        log.append(f"{race['course']} : {len(picks)} places publies ({nums})")
     return "; ".join(log)
 
 
