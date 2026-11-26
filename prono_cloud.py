@@ -30,7 +30,7 @@ TOPIC = os.environ.get("NTFY_TOPIC", "").strip()
 STAKE = 2.0                 # 2 EUR par cheval
 TAKE_PLACE = 0.18
 MIN_RAPPORT = 1.10
-HORSES_PER_RACE = 3         # 3 chevaux en simple place par course
+HORSES_PER_RACE = 2         # 2 chevaux en simple place : le plus de chances de gagner + le plus gros consensus presse
 MIN_P_TOP = 0.75            # course retenue si un cheval a 75 % ou plus d'etre place (pas de limite par jour)
 SCAN_AHEAD = 180            # on regarde les courses des 3 prochaines heures a chaque passage
 AFTERNOON = (11, 20)        # departs entre 11h et 20h (heure de Paris)
@@ -218,7 +218,7 @@ def evaluate(d, r, c, ps):
         else:
             mean = max(MIN_RAPPORT, 1 + (cotes[n] - 1) * 0.3)
             lo, hi = MIN_RAPPORT, mean * 1.3
-        res[n] = {"p_place": round(p_place, 3), "rapport_min": round(lo, 2),
+        res[n] = {"p_gagnant": round(q[n], 3), "p_place": round(p_place, 3), "rapport_min": round(lo, 2),
                   "rapport_moyen": round(mean, 2), "rapport_max": round(hi, 2)}
     return k, res
 
@@ -261,6 +261,20 @@ def race_info(d, reunion, course, ps, top=4):
     }
 
 
+def consensus(d, r, c):
+    """Pronostics de la presse (gratuits, PMU) : par cheval, nb de pronostiqueurs qui le citent et points (1er = 5 pts ... 5e = 1)."""
+    j = get(f"{PMU}/{fmt(d)}/R{r}/C{c}/pronostics-detailles") or {}
+    avis = [a for a in j.get("avis", []) if a.get("pronostics")]
+    out = {}
+    for a in avis:
+        for i, x in enumerate(a["pronostics"]):
+            o = out.setdefault(x["numPmu"], {"cite": 0, "points": 0, "en_1er": 0})
+            o["cite"] += 1
+            o["points"] += max(1, 5 - i)
+            o["en_1er"] += i == 0
+    return out, len(avis)
+
+
 def has_place(course):
     return any(p.get("typePari") in ("E_SIMPLE_PLACE", "SIMPLE_PLACE") for p in course.get("paris", []))
 
@@ -293,22 +307,18 @@ def score4(race):
 
 
 # ------------------------------------------------------------------ etapes
-PROMPT_BET = """L'utilisateur joue {n} chevaux en SIMPLE PLACÉ dans cette course, {stake:.0f} € chacun ({total:.0f} € au total).
-Il recevra ton conseil maintenant, environ 30 minutes avant le départ : c'est le pari final, il va le jouer.
-Objectif : le maximum de chevaux payés (3 places payées, donc au mieux tes {n} chevaux tous gagnants).
-
-Données PMU en direct ({heure}), les {top} favoris :
-- p_place : probabilité estimée d'être payé en placé (prudente),
-- rapport_min / moyen / max : rapport placé estimé pour 1 € d'après les enjeux déjà joués.
-Musique : chiffre = place (0 = au-delà de 9), lettre = discipline (a attelé, m monté, p plat, h haies, s steeple), D = disqualifié, T = tombé, A = arrêté, (25) = année.
+PROMPT_BET = """L'utilisateur joue 2 chevaux en SIMPLE PLACÉ dans cette course, {stake:.0f} € chacun ({total:.0f} € au total).
+Il recevra ton conseil maintenant, environ 30 minutes avant le départ. Les 2 chevaux sont déjà choisis selon sa règle :
+- cheval A : celui qui a la plus grande chance de GAGNER (p_gagnant, d'après les cotes PMU en direct),
+- cheval B : celui qui a le plus gros CONSENSUS des pronostiqueurs de la presse (cite = nb de pronostiqueurs sur {nb_avis}).
+Ne change pas les chevaux : explique simplement chaque choix.
+p_place = probabilité estimée d'être payé en placé ({k} places payées). Musique : chiffre = place (0 = au-delà de 9), lettre = discipline (a attelé, m monté, p plat, h haies, s steeple), D = disqualifié, T = tombé, A = arrêté.
 
 {data}
 
-Choisis exactement {n} chevaux DIFFÉRENTS parmi ceux-ci : ceux qui ont le plus de chances d'être payés.
-Méfie-toi du trot (D récents), des obstacles (T), des musiques irrégulières, des cotes qui montent fort.
 Réponds UNIQUEMENT :
-{{"chevaux": [{{"num": <numéro>, "probabilite": <0-1>, "pourquoi": "<1 à 2 phrases, tutoiement>"}}, ...{n} fois],
- "pourquoi": "<2 à 3 phrases sur la course>", "risques": "<1 à 2 phrases>"}}"""
+{{"chevaux": [{{"num": <numéro A>, "pourquoi": "<1 à 2 phrases, tutoiement>"}}, {{"num": <numéro B>, "pourquoi": "<1 à 2 phrases>"}}],
+ "pourquoi": "<1 à 2 phrases sur la course>", "risques": "<1 phrase>"}}"""
 
 
 def minutes_until(hour):
@@ -363,30 +373,33 @@ def step_bet(d, bets, plan):
     for p in due:
         reunion, course = find_race(d, p["r"], p["c"])
         ps = partants(d, p["r"], p["c"]) if course else []
-        race = race_info(d, reunion, course, ps, top=HORSES_PER_RACE + 2) if len(ps) >= HORSES_PER_RACE else None
+        race = race_info(d, reunion, course, ps, top=len(ps)) if len(ps) >= 4 else None
         if not race:
             log.append(f"{p['course']} : donnees indisponibles")
             continue
-        by_num = {h["num"]: h for h in race["chevaux"]}
+        cons, nb_avis = consensus(d, p["r"], p["c"])
+        hs = race["chevaux"]
+        top_win = max(hs, key=lambda h: (h.get("p_gagnant", 0), h.get("p_place", 0)))
+        rest = [h for h in hs if h["num"] != top_win["num"]]
+        ckey = lambda h: (cons.get(h["num"], {}).get("cite", 0), cons.get(h["num"], {}).get("points", 0), h.get("p_place", 0))
+        top_cons = max(rest, key=ckey)
+        if not cons.get(top_cons["num"]):  # pas de pronostic presse : 2e plus grande chance de gagner
+            top_cons = max(rest, key=lambda h: h.get("p_gagnant", 0))
+        sel = [top_win, top_cons]
+        for h in sel:
+            h["consensus"] = cons.get(h["num"], {"cite": 0, "points": 0, "en_1er": 0})
         try:
-            adv = ask(PROMPT_BET.format(n=HORSES_PER_RACE, stake=STAKE, total=STAKE * HORSES_PER_RACE,
-                                        heure=t.strftime("%H:%M"), top=len(race["chevaux"]),
-                                        data=json.dumps(race, ensure_ascii=False, separators=(",", ":"))))
+            adv = ask(PROMPT_BET.format(stake=STAKE, total=STAKE * 2, nb_avis=nb_avis, k=race["chevaux_payes_en_place"],
+                                        data=json.dumps({**race, "chevaux": sel}, ensure_ascii=False, separators=(",", ":"))))
         except Exception as e:
             adv = {"pourquoi": "", "risques": "", "chevaux": [], "erreur": str(e)[:100]}
-        picks, seen = [], set()
-        for x in adv.get("chevaux", []):
-            n = x.get("num")
-            if n in by_num and n not in seen:
-                picks.append((by_num[n], x)); seen.add(n)
-        # complete avec les plus surs si Claude a mal repondu
-        for h in sorted(race["chevaux"], key=lambda h: -h.get("p_place", 0)):
-            if len(picks) >= HORSES_PER_RACE:
-                break
-            if h["num"] not in seen:
-                picks.append((h, {})); seen.add(h["num"])
-        picks = picks[:HORSES_PER_RACE]
-        picks.sort(key=lambda hx: -float(hx[1].get("probabilite") or hx[0].get("p_place", 0)))
+        why = {x.get("num"): x for x in adv.get("chevaux", []) if isinstance(x, dict)}
+        c2 = top_cons["consensus"]
+        roles = [f"🏆 Plus grande chance de gagner ({top_win['p_gagnant'] * 100:.0f} %).",
+                 (f"📰 Consensus presse : cité par {c2['cite']} pronostiqueur{'s' if c2['cite'] > 1 else ''} sur {nb_avis}"
+                  + (f", {c2['en_1er']} fois en 1er." if c2["en_1er"] else ".")) if c2["cite"]
+                 else "📰 Pas de pronostic presse : 2e plus grande chance de gagner."]
+        picks = [(h, {**why.get(h["num"], {}), "role": roles[i]}) for i, h in enumerate(sel)]
         mins = int((race["depart_ts"] / 1000 - t.timestamp()) // 60)
         nums = " · ".join(f"n°{h['num']} {h['nom']}" for h, _ in picks)
         for i, (h, x) in enumerate(picks):
@@ -398,13 +411,14 @@ def step_bet(d, bets, plan):
                 "discipline": race["discipline"], "partants": race["partants"],
                 "places_payees": race["chevaux_payes_en_place"], "num": h["num"], "cheval": h["nom"],
                 "cote": h["cote"], "type_pari": "SIMPLE_PLACE", "type_label": "Simple placé", "mise": STAKE,
-                "probabilite": round(float(x.get("probabilite") or h.get("p_place", 0)), 2),
+                "probabilite": round(h.get("p_place", 0), 2), "p_gagnant": h.get("p_gagnant"),
+                "consensus": h.get("consensus"), "role": ["victoire", "consensus"][i],
                 "retour_min": round(h.get("rapport_min", 1.1) * STAKE, 2),
                 "retour_max": round(h.get("rapport_max", 1.3) * STAKE, 2),
-                "pourquoi": (x.get("pourquoi") or "") + (" " + adv.get("pourquoi", "") if i == 0 else ""),
+                "pourquoi": x["role"] + " " + (x.get("pourquoi") or "") + (" " + adv.get("pourquoi", "") if i == 0 else ""),
                 "risques": adv.get("risques", ""),
                 "plan_b": f"Avec lui dans cette course : {nums}",
-                "source": "claude" if x else "modele", "statut": "en_attente",
+                "source": "claude" if x.get("pourquoi") else "modele", "statut": "en_attente",
                 "cree_le": t.isoformat(timespec="minutes"), "cree_ts": int(t.timestamp() * 1000), "final": True,
             }
             title = (f"⏰ Départ dans {mins} min · {race['course']} {race['hippodrome']} {race['depart']} · "
