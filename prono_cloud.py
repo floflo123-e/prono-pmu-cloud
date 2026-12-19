@@ -4,7 +4,7 @@ Toutes les 10 min (9h-23h, heure de Paris) :
   - resultats des paris conseilles deja courus ;
   - si une course avec un cheval tres solide part dans 25 a 55 min, Claude donne le pari final
     (la notification sert de rappel "30 min avant") ;
-  - (Quinte+ supprime le 19/12/2026)
+  - (Quinte+ et chat supprimes le 19/12/2026)
   - chat : repond aux messages envoyes depuis l'appli.
 L'etat est relu depuis le canal ntfy (aucun fichier a sauvegarder).
 
@@ -732,8 +732,7 @@ def main(mode):
         return
     bets, quinte, chat, model, boxes, plan = state()
     log = []
-    for name, fn in (("chat", lambda: step_chats(d, bets, quinte, chat, boxes)),
-                     ("resultats", lambda: step_results(d, bets)),
+    for name, fn in (("resultats", lambda: step_results(d, bets)),
                      ("plan", lambda: step_plan(d, plan, bets) if mode == "tick" else "-"),
                      ("pari", lambda: step_bet(d, bets, plan) if mode == "tick" else "-")):  # Quinte+ supprime (19/12)
         try:
