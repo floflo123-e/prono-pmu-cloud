@@ -263,9 +263,10 @@ def race_info(d, reunion, course, ps, top=4):
 
 
 def consensus(d, r, c):
-    """Pronostics de la presse (gratuits, PMU) : par cheval, nb de pronostiqueurs qui le citent et points (1er = 5 pts ... 5e = 1)."""
+    """Pronostics des experts Equidia (gratuits, flux PMU) : par cheval, nb d'experts qui le citent et points (1er = 5 pts ... 5e = 1).
+    Choix de l'utilisateur (19/12) : source = Equidia uniquement (Courrier Picard et l'IA PMU ne sont pas dans le flux)."""
     j = get(f"{PMU}/{fmt(d)}/R{r}/C{c}/pronostics-detailles") or {}
-    avis = [a for a in j.get("avis", []) if a.get("pronostics")]
+    avis = [a for a in j.get("avis", []) if a.get("pronostics") and "equidia" in (a.get("societe") or "").lower()]
     out = {}
     for a in avis:
         for i, x in enumerate(a["pronostics"]):
@@ -311,7 +312,7 @@ def score4(race):
 PROMPT_BET = """L'utilisateur joue 2 chevaux en SIMPLE PLACÉ dans cette course ({stake:.0f} € chacun){extra}.
 Il recevra ton conseil maintenant, environ 30 minutes avant le départ. Les 2 chevaux sont déjà choisis selon sa règle :
 - cheval A : celui qui a la plus grande chance d'être PLACÉ (p_place, 70 % ou plus),
-- cheval B : celui qui a le plus gros CONSENSUS des pronostiqueurs de la presse (cite = nb de pronostiqueurs sur {nb_avis}).
+- cheval B : celui qui a le plus gros CONSENSUS des experts EQUIDIA (cite = nb d'experts sur {nb_avis}).
 Ne change pas les chevaux : explique simplement chaque choix.
 p_place = probabilité estimée d'être payé en placé ({k} places payées). Musique : chiffre = place (0 = au-delà de 9), lettre = discipline (a attelé, m monté, p plat, h haies, s steeple), D = disqualifié, T = tombé, A = arrêté.
 
@@ -399,9 +400,9 @@ def step_bet(d, bets, plan):
         why = {x.get("num"): x for x in adv.get("chevaux", []) if isinstance(x, dict)}
         c2 = top_cons["consensus"]
         roles = [f"🎯 Plus grande chance d'être placé ({top_win['p_place'] * 100:.0f} %).",
-                 (f"📰 Consensus presse : cité par {c2['cite']} pronostiqueur{'s' if c2['cite'] > 1 else ''} sur {nb_avis}"
+                 (f"📰 Consensus Equidia : cité par {c2['cite']} expert{'s' if c2['cite'] > 1 else ''} sur {nb_avis}"
                   + (f", {c2['en_1er']} fois en 1er." if c2["en_1er"] else ".")) if c2["cite"]
-                 else "📰 Pas de pronostic presse : 2e plus grande chance d'être placé."]
+                 else "📰 Pas de pronostic Equidia : 2e plus grande chance d'être placé."]
         picks = [(h, {**why.get(h["num"], {}), "role": roles[i]}) for i, h in enumerate(sel)]
         mins = int((race["depart_ts"] / 1000 - t.timestamp()) // 60)
         nums = " · ".join(f"n°{h['num']} {h['nom']}" for h, _ in picks)
