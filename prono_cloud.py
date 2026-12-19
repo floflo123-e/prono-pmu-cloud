@@ -4,7 +4,7 @@ Toutes les 10 min (9h-23h, heure de Paris) :
   - resultats des paris conseilles deja courus ;
   - si une course avec un cheval tres solide part dans 25 a 55 min, Claude donne le pari final
     (la notification sert de rappel "30 min avant") ;
-  - Quinte+ : avis de Claude 25 a 55 min avant le depart ;
+  - (Quinte+ supprime le 19/12/2026)
   - chat : repond aux messages envoyes depuis l'appli.
 L'etat est relu depuis le canal ntfy (aucun fichier a sauvegarder).
 
@@ -27,11 +27,12 @@ TZ = ZoneInfo("Europe/Paris")
 PMU = "https://online.turfinfo.api.pmu.fr/rest/client/1/programme"
 NTFY = "https://ntfy.sh"
 TOPIC = os.environ.get("NTFY_TOPIC", "").strip()
-STAKE = 2.0                 # 2 EUR par cheval
+STAKE = 1.0                 # 1 EUR par cheval en simple place
+STAKE_2SUR4 = 3.0           # + un 2 sur 4 a 3 EUR avec les 2 memes chevaux
 TAKE_PLACE = 0.18
 MIN_RAPPORT = 1.10
 HORSES_PER_RACE = 2         # 2 chevaux en simple place : le plus de chances de gagner + le plus gros consensus presse
-MIN_P_TOP = 0.75            # course retenue si un cheval a 75 % ou plus d'etre place (pas de limite par jour)
+MIN_P_TOP = 0.70            # course retenue si un cheval a 70 % ou plus d'etre place (pas de limite par jour)
 SCAN_AHEAD = 180            # on regarde les courses des 3 prochaines heures a chaque passage
 AFTERNOON = (11, 20)        # departs entre 11h et 20h (heure de Paris)
 PLAN_FROM_HOUR = 8          # recherche des courses des 8h (avant les courses de 11h)
@@ -307,9 +308,9 @@ def score4(race):
 
 
 # ------------------------------------------------------------------ etapes
-PROMPT_BET = """L'utilisateur joue 2 chevaux en SIMPLE PLACÉ dans cette course, {stake:.0f} € chacun ({total:.0f} € au total).
+PROMPT_BET = """L'utilisateur joue 2 chevaux en SIMPLE PLACÉ dans cette course ({stake:.0f} € chacun){extra}.
 Il recevra ton conseil maintenant, environ 30 minutes avant le départ. Les 2 chevaux sont déjà choisis selon sa règle :
-- cheval A : celui qui a la plus grande chance de GAGNER (p_gagnant, d'après les cotes PMU en direct),
+- cheval A : celui qui a la plus grande chance d'être PLACÉ (p_place, 70 % ou plus),
 - cheval B : celui qui a le plus gros CONSENSUS des pronostiqueurs de la presse (cite = nb de pronostiqueurs sur {nb_avis}).
 Ne change pas les chevaux : explique simplement chaque choix.
 p_place = probabilité estimée d'être payé en placé ({k} places payées). Musique : chiffre = place (0 = au-delà de 9), lettre = discipline (a attelé, m monté, p plat, h haies, s steeple), D = disqualifié, T = tombé, A = arrêté.
@@ -327,7 +328,7 @@ def minutes_until(hour):
 
 
 def step_plan(d, plan, bets):
-    """Toutes les 10 min (8h-20h) : ajoute chaque course francaise 11h-20h ou un cheval a 75 % ou plus d'etre place."""
+    """Toutes les 10 min (8h-20h) : ajoute chaque course francaise 11h-20h ou un cheval a 70 % ou plus d'etre place."""
     if not (PLAN_FROM_HOUR <= now().hour < AFTERNOON[1]):
         return f"plan : {', '.join(p['course'] + ' ' + p['depart'] for p in plan) or '-'}"
     bet_on = {b["course"] for b in bets.values()}
@@ -378,27 +379,29 @@ def step_bet(d, bets, plan):
             log.append(f"{p['course']} : donnees indisponibles")
             continue
         cons, nb_avis = consensus(d, p["r"], p["c"])
+        deux4 = any("DEUX_SUR_QUATRE" in (x.get("typePari") or "") for x in course.get("paris", []))
         hs = race["chevaux"]
-        top_win = max(hs, key=lambda h: (h.get("p_gagnant", 0), h.get("p_place", 0)))
+        top_win = max(hs, key=lambda h: (h.get("p_place", 0), h.get("p_gagnant", 0)))
         rest = [h for h in hs if h["num"] != top_win["num"]]
         ckey = lambda h: (cons.get(h["num"], {}).get("cite", 0), cons.get(h["num"], {}).get("points", 0), h.get("p_place", 0))
         top_cons = max(rest, key=ckey)
         if not cons.get(top_cons["num"]):  # pas de pronostic presse : 2e plus grande chance de gagner
-            top_cons = max(rest, key=lambda h: h.get("p_gagnant", 0))
+            top_cons = max(rest, key=lambda h: (h.get("p_place", 0), h.get("p_gagnant", 0)))
         sel = [top_win, top_cons]
         for h in sel:
             h["consensus"] = cons.get(h["num"], {"cite": 0, "points": 0, "en_1er": 0})
         try:
-            adv = ask(PROMPT_BET.format(stake=STAKE, total=STAKE * 2, nb_avis=nb_avis, k=race["chevaux_payes_en_place"],
+            adv = ask(PROMPT_BET.format(stake=STAKE, extra=(f", plus un 2 SUR 4 à {STAKE_2SUR4:.0f} € avec ces 2 chevaux (gagnant si les 2 finissent dans les 4 premiers)"
+                                                           if deux4 else ""), nb_avis=nb_avis, k=race["chevaux_payes_en_place"],
                                         data=json.dumps({**race, "chevaux": sel}, ensure_ascii=False, separators=(",", ":"))))
         except Exception as e:
             adv = {"pourquoi": "", "risques": "", "chevaux": [], "erreur": str(e)[:100]}
         why = {x.get("num"): x for x in adv.get("chevaux", []) if isinstance(x, dict)}
         c2 = top_cons["consensus"]
-        roles = [f"🏆 Plus grande chance de gagner ({top_win['p_gagnant'] * 100:.0f} %).",
+        roles = [f"🎯 Plus grande chance d'être placé ({top_win['p_place'] * 100:.0f} %).",
                  (f"📰 Consensus presse : cité par {c2['cite']} pronostiqueur{'s' if c2['cite'] > 1 else ''} sur {nb_avis}"
                   + (f", {c2['en_1er']} fois en 1er." if c2["en_1er"] else ".")) if c2["cite"]
-                 else "📰 Pas de pronostic presse : 2e plus grande chance de gagner."]
+                 else "📰 Pas de pronostic presse : 2e plus grande chance d'être placé."]
         picks = [(h, {**why.get(h["num"], {}), "role": roles[i]}) for i, h in enumerate(sel)]
         mins = int((race["depart_ts"] / 1000 - t.timestamp()) // 60)
         nums = " · ".join(f"n°{h['num']} {h['nom']}" for h, _ in picks)
@@ -422,9 +425,19 @@ def step_bet(d, bets, plan):
                 "cree_le": t.isoformat(timespec="minutes"), "cree_ts": int(t.timestamp() * 1000), "final": True,
             }
             title = (f"⏰ Départ dans {mins} min · {race['course']} {race['hippodrome']} {race['depart']} · "
-                     f"{len(picks)} × SIMPLE PLACÉ {STAKE:.0f} € : " + ", ".join(str(hh["num"]) for hh, _ in picks))
+                     f"{len(picks)} × SIMPLE PLACÉ {STAKE:.0f} € : " + ", ".join(str(hh["num"]) for hh, _ in picks)
+                     + (f" · 2/4 {STAKE_2SUR4:.0f} € : {top_win['num']}-{top_cons['num']}" if deux4 else ""))
             publish("bet", title, {"bet": bet, **({"silent": True} if i else {})}, priority=5 if i == 0 else 1)
-        log.append(f"{race['course']} : {len(picks)} places publies ({nums})")
+        if deux4:
+            a, b2 = top_win, top_cons
+            bet = {**bet, "id": f"{d.isoformat()}-{race['course']}-2sur4", "num": a["num"], "num2": b2["num"],
+                   "cheval": f"{a['nom']} + {b2['nom']}", "cote": 0, "type_pari": "DEUX_SUR_QUATRE", "type_label": "2 sur 4",
+                   "mise": STAKE_2SUR4, "probabilite": round(a.get("p_place", 0) * b2.get("p_place", 0), 2), "p_gagnant": None, "consensus": None, "role": "deux_sur_quatre",
+                   "retour_min": None, "retour_max": None,
+                   "pourquoi": f"🔗 2 sur 4 : n°{a['num']} et n°{b2['num']} doivent finir tous les deux dans les 4 premiers.",
+                   "risques": "", "plan_b": f"Avec lui dans cette course : {nums}"}
+            publish("bet", f"2 sur 4 {STAKE_2SUR4:.0f} € · {race['course']} : {a['num']}-{b2['num']}", {"bet": bet, "silent": True}, priority=1)
+        log.append(f"{race['course']} : {len(picks)} places{' + 2 sur 4' if deux4 else ''} publies ({nums})")
     return "; ".join(log)
 
 
@@ -437,7 +450,16 @@ def step_results(d, bets):
         if not j:
             continue
         rapport = None
-        for p in j:
+        if b.get("type_pari") == "DEUX_SUR_QUATRE":
+            want = {str(b["num"]), str(b.get("num2"))}
+            for p in j:
+                if "DEUX_SUR_QUATRE" in p["typePari"]:
+                    for r in p.get("rapports", []):
+                        if set(r["combinaison"].split("-")) == want:
+                            rapport = r["dividendePourUnEuro"] / 100
+                    if rapport:
+                        break
+        for p in ([] if b.get("type_pari") == "DEUX_SUR_QUATRE" else j):
             if p["typePari"] in ("E_SIMPLE_PLACE", "SIMPLE_PLACE"):
                 for r in p.get("rapports", []):
                     if str(b["num"]) in r["combinaison"].split("-"):
@@ -446,6 +468,10 @@ def step_results(d, bets):
                     break
         ps = partants(d, b["r"], b["c"], all_=True)
         me = next((p for p in ps if p["numPmu"] == b["num"]), {})
+        if b.get("num2") is not None:  # 2 sur 4 : rembourse si l'un des 2 ne court pas
+            me2 = next((p for p in ps if p["numPmu"] == b["num2"]), {})
+            if me2.get("statut") == "NON_PARTANT":
+                me = me2
         arrivee = [p["numPmu"] for p in sorted((p for p in ps if p.get("ordreArrivee")), key=lambda p: p["ordreArrivee"])[:5]]
         if me.get("statut") == "NON_PARTANT":
             retour, verdict = b["mise"], "rembourse"
@@ -464,7 +490,7 @@ def step_results(d, bets):
         emoji = "✅" if retour > mise else ("↩️" if retour == mise else "❌")
         for i, (b, r) in enumerate(items):
             last = i == len(items) - 1
-            title = (f"{emoji} {b0['course']} {b0['hippodrome']} : {payes}/{len(items)} placés · "
+            title = (f"{emoji} {b0['course']} {b0['hippodrome']} : {payes}/{len(items)} gagnés · "
                      f"{retour:.2f} € pour {mise:.0f} € ({retour - mise:+.2f} €)") if last else f"{b['cheval']} : {r['statut']}"
             publish("result", title, {**r, **({} if last else {"silent": True})}, priority=4 if last else 1)
             b["statut"] = r["statut"]
@@ -692,8 +718,7 @@ def main(mode):
     for name, fn in (("chat", lambda: step_chats(d, bets, quinte, chat, boxes)),
                      ("resultats", lambda: step_results(d, bets)),
                      ("plan", lambda: step_plan(d, plan, bets) if mode == "tick" else "-"),
-                     ("pari", lambda: step_bet(d, bets, plan) if mode == "tick" else "-"),
-                     ("quinte", lambda: step_quinte(d, quinte, model) if mode == "tick" else "-")):
+                     ("pari", lambda: step_bet(d, bets, plan) if mode == "tick" else "-")):  # Quinte+ supprime (19/12)
         try:
             log.append(f"{name}: {fn()}")
         except Exception as e:  # une etape en echec ne bloque pas les autres
