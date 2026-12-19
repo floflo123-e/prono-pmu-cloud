@@ -13,7 +13,10 @@ Usage : python prono_cloud.py [tick|chat|candidates]
 """
 from __future__ import annotations
 import datetime as dt
+import html
 import json
+import re
+import unicodedata
 import os
 import shutil
 import subprocess
@@ -262,19 +265,79 @@ def race_info(d, reunion, course, ps, top=4):
     }
 
 
-def consensus(d, r, c):
-    """Pronostics des experts Equidia (gratuits, flux PMU) : par cheval, nb d'experts qui le citent et points (1er = 5 pts ... 5e = 1).
-    Choix de l'utilisateur (19/12) : source = Equidia uniquement (Courrier Picard et l'IA PMU ne sont pas dans le flux)."""
+BROWSER_UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36"
+_html_cache = {}
+
+
+def get_html(url):
+    if url in _html_cache:
+        return _html_cache[url]
+    txt = ""
+    try:
+        r = requests.get(url, headers={"User-Agent": BROWSER_UA, "Accept-Language": "fr-FR,fr"}, timeout=25)
+        if r.status_code == 200:
+            txt = r.text
+    except requests.RequestException:
+        pass
+    _html_cache[url] = txt
+    return txt
+
+
+def slug(x):
+    x = unicodedata.normalize("NFKD", x or "").encode("ascii", "ignore").decode().lower()
+    return re.sub(r"[^a-z0-9]+", "-", x).strip("-")
+
+
+def src_equidia_pmu(d, r, c):
+    """Flux PMU : experts Equidia (fusionnes en 1 source) + autres journaux (Le Parisien, Turfomania, Corse Matin...)."""
     j = get(f"{PMU}/{fmt(d)}/R{r}/C{c}/pronostics-detailles") or {}
-    avis = [a for a in j.get("avis", []) if a.get("pronostics") and "equidia" in (a.get("societe") or "").lower()]
+    out, eq = {}, {}
+    for a in j.get("avis", []):
+        nums = [x["numPmu"] for x in a.get("pronostics", []) if x.get("numPmu")]
+        if not nums:
+            continue
+        soc = a.get("societe") or "?"
+        if "equidia" in soc.lower():
+            for i, n in enumerate(nums):
+                eq[n] = eq.get(n, 0) + max(1, 5 - i)
+        else:
+            out[soc] = nums
+    if eq:
+        out["Equidia"] = [n for n, _ in sorted(eq.items(), key=lambda x: -x[1])]
+    return out
+
+
+def src_zoneturf(d, course_name):
+    """Zone-Turf : son pronostic (5 chevaux) pour chaque course du jour."""
+    page = get_html("https://www.zone-turf.fr/pronostics/" + ("" if d == now().date() else "demain/"))
+    txt = re.sub(r"\s+", " ", html.unescape(re.sub(r"<[^>]+>", " ", page)))
+    key = course_name.strip()[:14]  # le PMU coupe parfois le nom (ex. « PRIX JEAN DUMOUCH »)
+    m = re.search(re.escape(key) + r"(?:(?!N° Course).){0,450}?Zone-Turf\.fr((?: \d{1,2})+)", txt, re.I) if len(key) >= 6 else None
+    return {"Zone-Turf": [int(x) for x in m.group(1).split()][:8]} if m else {}
+
+
+def consensus(d, r, c, course_name=""):
+    """Tous les pronostiqueurs gratuits lisibles automatiquement (Equidia, journaux du flux PMU, Zone-Turf).
+    Par cheval : nb de sources qui le citent, points (1er = 5 pts ... 5e et au-dela = 1), nb de fois en 1er.
+    Retour : (par_cheval, nb_sources, noms des sources)."""
+    sources = {}
+    for fn in (lambda: src_equidia_pmu(d, r, c), lambda: src_zoneturf(d, course_name)):  # Geny refuse les robots : non utilise
+        try:
+            for name, nums in fn().items():
+                key = slug(name)
+                if key and key not in {slug(k) for k in sources}:
+                    sources[name] = nums
+        except Exception:
+            pass
     out = {}
-    for a in avis:
-        for i, x in enumerate(a["pronostics"]):
-            o = out.setdefault(x["numPmu"], {"cite": 0, "points": 0, "en_1er": 0})
+    for name, nums in sources.items():
+        for i, n in enumerate(nums[:8]):
+            o = out.setdefault(n, {"cite": 0, "points": 0, "en_1er": 0, "sources": []})
             o["cite"] += 1
             o["points"] += max(1, 5 - i)
             o["en_1er"] += i == 0
-    return out, len(avis)
+            o["sources"].append(name)
+    return out, len(sources), sorted(sources)
 
 
 def pmu_prono(d, r, c):
@@ -318,7 +381,7 @@ def score4(race):
 PROMPT_BET = """L'utilisateur joue 2 chevaux en SIMPLE PLACÉ dans cette course ({stake:.0f} € chacun){extra}.
 Il recevra ton conseil maintenant, environ 30 minutes avant le départ. Les 2 chevaux sont déjà choisis selon sa règle :
 - cheval A : celui qui a la plus grande chance d'être PLACÉ (p_place, 70 % ou plus),
-- cheval B : celui qui a le plus gros CONSENSUS des experts EQUIDIA (cite = nb d'experts sur {nb_avis}).
+- cheval B : celui qui a le plus gros CONSENSUS des pronostiqueurs (cite = nb de sources sur {nb_avis} : Equidia, journaux de presse, Zone-Turf).
 Ne change pas les chevaux : explique simplement chaque choix.
 rang_prono_pmu = place du cheval dans le pronostic officiel PMU (1 = favori du PMU, absent = pas dans sa sélection).
 p_place = probabilité estimée d'être payé en placé ({k} places payées). Musique : chiffre = place (0 = au-delà de 9), lettre = discipline (a attelé, m monté, p plat, h haies, s steeple), D = disqualifié, T = tombé, A = arrêté.
@@ -386,7 +449,7 @@ def step_bet(d, bets, plan):
         if not race:
             log.append(f"{p['course']} : donnees indisponibles")
             continue
-        cons, nb_avis = consensus(d, p["r"], p["c"])
+        cons, nb_avis, src_names = consensus(d, p["r"], p["c"], course.get("libelle", ""))
         deux4 = any("DEUX_SUR_QUATRE" in (x.get("typePari") or "") for x in course.get("paris", []))
         hs = race["chevaux"]
         top_win = max(hs, key=lambda h: (h.get("p_place", 0), h.get("p_gagnant", 0)))
@@ -394,7 +457,7 @@ def step_bet(d, bets, plan):
         ckey = lambda h: (cons.get(h["num"], {}).get("cite", 0), cons.get(h["num"], {}).get("points", 0), h.get("p_place", 0))
         top_cons = max(rest, key=ckey)
         pp = pmu_prono(d, p["r"], p["c"])
-        b_src = "equidia"
+        b_src = "presse"
         if not cons.get(top_cons["num"]):  # pas d'Equidia : 1er du pronostic PMU, sinon 2e plus grande chance d'etre place
             in_pmu = [h for h in rest if h["num"] in pp]
             if in_pmu:
@@ -403,7 +466,7 @@ def step_bet(d, bets, plan):
                 top_cons, b_src = max(rest, key=lambda h: (h.get("p_place", 0), h.get("p_gagnant", 0))), "place"
         sel = [top_win, top_cons]
         for h in sel:
-            h["consensus"] = cons.get(h["num"], {"cite": 0, "points": 0, "en_1er": 0})
+            h["consensus"] = {k: v for k, v in cons.get(h["num"], {"cite": 0, "points": 0, "en_1er": 0}).items() if k != "sources"}
             h["rang_prono_pmu"] = pp.get(h["num"])
         try:
             adv = ask(PROMPT_BET.format(stake=STAKE, extra=(f", plus un 2 SUR 4 à {STAKE_2SUR4:.0f} € avec ces 2 chevaux (gagnant si les 2 finissent dans les 4 premiers)"
@@ -414,10 +477,10 @@ def step_bet(d, bets, plan):
         why = {x.get("num"): x for x in adv.get("chevaux", []) if isinstance(x, dict)}
         c2 = top_cons["consensus"]
         roles = [f"🎯 Plus grande chance d'être placé ({top_win['p_place'] * 100:.0f} %).",
-                 (f"📰 Consensus Equidia : cité par {c2['cite']} expert{'s' if c2['cite'] > 1 else ''} sur {nb_avis}"
+                 (f"📰 Consensus des pronostiqueurs : cité par {c2['cite']} source{'s' if c2['cite'] > 1 else ''} sur {nb_avis}"
                   + (f", {c2['en_1er']} fois en 1er." if c2["en_1er"] else ".")) if c2["cite"]
-                 else (f"📰 Pas de pronostic Equidia : n°1 du pronostic PMU." if b_src == "pmu"
-                       else "📰 Pas de pronostic Equidia ni PMU : 2e plus grande chance d'être placé.")]
+                 else (f"📰 Aucun pronostiqueur : n°1 du pronostic PMU." if b_src == "pmu"
+                       else "📰 Aucun pronostiqueur ni pronostic PMU : 2e plus grande chance d'être placé.")]
         picks = [(h, {**why.get(h["num"], {}), "role": roles[i]}) for i, h in enumerate(sel)]
         mins = int((race["depart_ts"] / 1000 - t.timestamp()) // 60)
         nums = " · ".join(f"n°{h['num']} {h['nom']}" for h, _ in picks)
@@ -433,6 +496,7 @@ def step_bet(d, bets, plan):
                 "probabilite": round(h.get("p_place", 0), 2), "p_gagnant": h.get("p_gagnant"),
                 "consensus": h.get("consensus"), "role": ["victoire", "consensus"][i],
                 "prono_pmu": [n for n, _ in sorted(pp.items(), key=lambda x: x[1])][:8], "rang_pmu": pp.get(h["num"]), "source_b": b_src,
+                "sources": src_names, "sources_cheval": cons.get(h["num"], {}).get("sources", []),
                 "retour_min": round(h.get("rapport_min", 1.1) * STAKE, 2),
                 "retour_max": round(h.get("rapport_max", 1.3) * STAKE, 2),
                 "pourquoi": x["role"] + " " + (x.get("pourquoi") or "") + (" " + adv.get("pourquoi", "") if i == 0 else ""),
@@ -450,7 +514,7 @@ def step_bet(d, bets, plan):
             bet = {**bet, "id": f"{d.isoformat()}-{race['course']}-2sur4", "num": a["num"], "num2": b2["num"],
                    "cheval": f"{a['nom']} + {b2['nom']}", "cote": 0, "type_pari": "DEUX_SUR_QUATRE", "type_label": "2 sur 4",
                    "mise": STAKE_2SUR4, "probabilite": round(a.get("p_place", 0) * b2.get("p_place", 0), 2), "p_gagnant": None, "consensus": None, "role": "deux_sur_quatre",
-                   "retour_min": None, "retour_max": None, "rang_pmu": None,
+                   "retour_min": None, "retour_max": None, "rang_pmu": None, "sources_cheval": [],
                    "pourquoi": f"🔗 2 sur 4 : n°{a['num']} et n°{b2['num']} doivent finir tous les deux dans les 4 premiers.",
                    "risques": "", "plan_b": f"Avec lui dans cette course : {nums}"}
             publish("bet", f"2 sur 4 {STAKE_2SUR4:.0f} € · {race['course']} : {a['num']}-{b2['num']}", {"bet": bet, "silent": True}, priority=1)
